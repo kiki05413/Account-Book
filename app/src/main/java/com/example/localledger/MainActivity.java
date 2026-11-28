@@ -2,14 +2,15 @@ package com.example.localledger;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.KeyguardManager;
 import android.app.NotificationManager;
+import android.Manifest;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
-import android.hardware.biometrics.BiometricManager;
-import android.hardware.biometrics.BiometricPrompt;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -18,6 +19,7 @@ import android.provider.Telephony;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -28,9 +30,6 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import android.os.CancellationSignal;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.TypedValue;
 
 import java.io.OutputStream;
@@ -44,11 +43,11 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.Executor;
 
 public final class MainActivity extends Activity {
     private static final int EXPORT_REQUEST = 41;
-    private static final int DEVICE_CREDENTIAL_REQUEST = 42;
+    private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
+    static final String ACTION_OPEN_HOME = "com.example.localledger.OPEN_HOME";
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final DateTimeFormatter DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
     private static final DecimalFormat MONEY_FORMAT =
@@ -56,7 +55,7 @@ public final class MainActivity extends Activity {
     private LedgerDatabase database;
     private LinearLayout root;
     private YearMonth selectedMonth = YearMonth.now();
-    private boolean unlocked;
+    private boolean refreshSettingsOnResume;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -71,29 +70,27 @@ public final class MainActivity extends Activity {
         getWindow().setFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE,
                 android.view.WindowManager.LayoutParams.FLAG_SECURE);
         database = new LedgerDatabase(this);
-        unlocked = false;
         showHome();
-        requestUnlock();
+        requestNotificationPermission();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (unlocked && hasBeenPaused) {
-            hasBeenPaused = false;
-            unlocked = false;
-            requestUnlock();
-        } else if (root != null && unlocked) {
-            showHome();
+        if (refreshSettingsOnResume) {
+            refreshSettingsOnResume = false;
+            showSettings();
         }
     }
 
-    private boolean hasBeenPaused;
-
     @Override
-    protected void onPause() {
-        super.onPause();
-        if (unlocked) hasBeenPaused = true;
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (ACTION_OPEN_HOME.equals(intent.getAction())) {
+            refreshSettingsOnResume = false;
+            showHome();
+        }
     }
 
     @Override
@@ -110,179 +107,216 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == DEVICE_CREDENTIAL_REQUEST) {
-            unlocked = resultCode == RESULT_OK;
-            if (unlocked) showHome();
-            else showLockedMessage();
-        } else if (requestCode == EXPORT_REQUEST && resultCode == RESULT_OK && data != null) {
+        if (requestCode == EXPORT_REQUEST && resultCode == RESULT_OK && data != null) {
             exportCsv(data.getData());
         }
     }
 
-    private void requestUnlock() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            int authenticators = BiometricManager.Authenticators.BIOMETRIC_WEAK
-                    | BiometricManager.Authenticators.DEVICE_CREDENTIAL;
-            BiometricPrompt prompt = new BiometricPrompt.Builder(this)
-                    .setTitle("解鎖本地記帳")
-                    .setSubtitle("使用指紋或手機螢幕鎖驗證")
-                    .setAllowedAuthenticators(authenticators)
-                    .build();
-            Executor executor = command -> new Handler(Looper.getMainLooper()).post(command);
-            prompt.authenticate(new CancellationSignal(), executor,
-                    new BiometricPrompt.AuthenticationCallback() {
-                        @Override
-                        public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
-                            unlocked = true;
-                            showHome();
-                        }
-
-                        @Override
-                        public void onAuthenticationError(int errorCode, CharSequence errString) {
-                            unlocked = false;
-                            showLockedMessage();
-                        }
-                    });
-            return;
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    NOTIFICATION_PERMISSION_REQUEST);
         }
-
-        KeyguardManager keyguard = (KeyguardManager) getSystemService(KEYGUARD_SERVICE);
-        if (keyguard != null && keyguard.isDeviceSecure()) {
-            Intent credential = keyguard.createConfirmDeviceCredentialIntent(
-                    "解鎖本地記帳", "使用手機螢幕鎖驗證");
-            if (credential != null) {
-                startActivityForResult(credential, DEVICE_CREDENTIAL_REQUEST);
-                return;
-            }
-        }
-        unlocked = false;
-        showLockedMessage();
-    }
-
-    private void showLockedMessage() {
-        root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setGravity(Gravity.CENTER);
-        root.setPadding(dp(24), dp(24), dp(24), dp(24));
-        TextView message = text("請先設定手機螢幕鎖，才能使用本地記帳。", 18);
-        root.addView(message);
-        Button retry = button("重新驗證");
-        retry.setOnClickListener(v -> requestUnlock());
-        root.addView(retry);
-        setContentView(root);
     }
 
     private void showHome() {
-        if (!unlocked) {
-            if (root == null) showLockedMessage();
-            return;
-        }
         beginPage("本地記帳", false);
+        addBody("港幣・人民幣分開管理，資料只保存在此裝置");
 
+        LinearLayout monthCard = addPanel();
         LinearLayout monthRow = horizontal();
-        Button previous = button("‹");
+        Button previous = iconButton("‹");
+        previous.setContentDescription("上一個月");
         previous.setOnClickListener(v -> {
             selectedMonth = selectedMonth.minusMonths(1);
             showHome();
         });
-        monthRow.addView(previous, new LinearLayout.LayoutParams(dp(54), dp(48)));
-        TextView month = text(selectedMonth.format(DateTimeFormatter.ofPattern("yyyy 年 M 月")), 20);
+        monthRow.addView(previous, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView month = text(selectedMonth.format(DateTimeFormatter.ofPattern("yyyy 年 M 月")), 19);
+        month.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
         month.setGravity(Gravity.CENTER);
         monthRow.addView(month, new LinearLayout.LayoutParams(0, dp(48), 1));
-        Button next = button("›");
+        Button next = iconButton("›");
+        next.setContentDescription("下一個月");
         next.setOnClickListener(v -> {
             selectedMonth = selectedMonth.plusMonths(1);
             showHome();
         });
-        monthRow.addView(next, new LinearLayout.LayoutParams(dp(54), dp(48)));
-        root.addView(monthRow);
+        monthRow.addView(next, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        monthCard.addView(monthRow);
 
         long start = monthStart(selectedMonth);
         long end = monthStart(selectedMonth.plusMonths(1));
-        addSectionTitle("月度支出");
-        addBody("港幣 HKD  " + money(database.total("HKD", start, end)));
-        addBody("人民幣 CNY  " + money(database.total("CNY", start, end)));
+        addSectionTitle("本月支出");
+        LinearLayout summaryRow = horizontal();
+        summaryRow.addView(summaryCard("港幣 HKD", "HKD",
+                database.total("HKD", start, end), R.color.ledger_green_soft),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        View gap = new View(this);
+        summaryRow.addView(gap, new LinearLayout.LayoutParams(dp(12), 1));
+        summaryRow.addView(summaryCard("人民幣 CNY", "CNY",
+                database.total("CNY", start, end), R.color.ledger_gold_soft),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        root.addView(summaryRow);
 
         addSectionTitle("類別統計");
-        List<LedgerDatabase.CategoryTotal> totals = database.categoryTotals(start, end);
-        if (totals.isEmpty()) addBody("本月暫無記錄");
-        for (LedgerDatabase.CategoryTotal total : totals) {
-            addBody(total.category + " · " + currencyName(total.currency) + " " + money(total.amountMinor));
+        List<LedgerDatabase.CategoryTotal> categoryTotals = database.categoryTotals(start, end);
+        LinearLayout categoryPanel = addPanel();
+        if (categoryTotals.isEmpty()) {
+            addEmptyState(categoryPanel, "這個月還沒有記錄", "新增一筆帳目，月度概覽就會顯示在這裡。");
+        } else {
+            for (int i = 0; i < categoryTotals.size(); i++) {
+                LedgerDatabase.CategoryTotal total = categoryTotals.get(i);
+                addKeyValueRow(categoryPanel, total.category + " · " + currencyName(total.currency),
+                        money(total.amountMinor), i < categoryTotals.size() - 1,
+                        () -> showTransactions(total.category, total.currency));
+            }
         }
 
-        addSectionTitle("功能");
-        addAction("記錄明細", this::showTransactions);
-        addAction("待確認短信", this::showPending);
-        addAction("新增記錄", () -> editEntry(null, -1));
-        addAction("設定與匯出", this::showSettings);
+        addSectionTitle("快速操作");
+        addActionGrid(
+                new String[]{"記錄明細", "待確認短信", "新增記錄", "設定與匯出"},
+                new Runnable[]{this::showTransactions, this::showPending,
+                        () -> editEntry(null, -1), this::showSettings});
     }
 
     private void showTransactions() {
-        beginPage("記錄明細", true);
-        addAction("新增記錄", () -> editEntry(null, -1));
+        showTransactions(null, null);
+    }
+
+    private void showTransactions(String categoryFilter, String currencyFilter) {
+        boolean filtered = categoryFilter != null && currencyFilter != null;
+        beginPage(filtered ? categoryFilter + "記錄" : "記錄明細", true);
+        if (filtered) {
+            addBody(selectedMonth.format(DateTimeFormatter.ofPattern("yyyy 年 M 月"))
+                    + " · " + categoryFilter + " · " + currencyName(currencyFilter));
+        }
+        addPrimaryAction("＋  新增記錄", () -> editEntry(null, -1));
         long start = monthStart(selectedMonth);
         long end = monthStart(selectedMonth.plusMonths(1));
         List<LedgerDatabase.Entry> entries = database.transactions(start, end);
-        if (entries.isEmpty()) addBody("本月暫無記錄");
+        int visibleCount = 0;
         for (LedgerDatabase.Entry entry : entries) {
-            LinearLayout row = verticalCard();
-            row.addView(text(entry.merchant + " · " + entry.category, 16));
-            row.addView(text(formatDateTime(entry.transactionAt) + " · " + entry.bank + " · "
-                    + currencyName(entry.currency) + " " + money(entry.amountMinor), 14));
-            row.addView(text(typeName(entry.type), 13));
-            row.setOnClickListener(v -> editEntry(entry, -1));
-            root.addView(row);
+            if (filtered && (!categoryFilter.equals(entry.category)
+                    || !currencyFilter.equals(entry.currency))) continue;
+            visibleCount++;
+            LinearLayout card = addPanel();
+            LinearLayout row = horizontal();
+            TextView merchant = text(entry.merchant, 17);
+            merchant.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            row.addView(merchant, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            TextView amount = text(currencySymbol(entry.currency) + money(entry.amountMinor), 17);
+            amount.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            amount.setTextColor(color(R.color.ledger_green_dark));
+            row.addView(amount);
+            card.addView(row);
+
+            LinearLayout metadata = horizontal();
+            TextView tag = chip(typeName(entry.type) + " · " + entry.category);
+            metadata.addView(tag, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            TextView date = text(formatDateTime(entry.transactionAt), 13);
+            date.setTextColor(color(R.color.ledger_muted));
+            metadata.addView(date);
+            LinearLayout.LayoutParams metaParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            metaParams.topMargin = dp(8);
+            card.addView(metadata, metaParams);
+            TextView source = text(entry.bank, 12);
+            source.setTextColor(color(R.color.ledger_muted));
+            card.addView(source);
+            card.setOnClickListener(v -> editEntry(entry, -1));
+        }
+        if (visibleCount == 0) {
+            LinearLayout empty = addPanel();
+            addEmptyState(empty, "沒有符合的記錄",
+                    filtered ? "這個月份沒有此類別的記錄。" : "本月新增的消費和轉賬會顯示在這裡。");
         }
     }
 
     private void showPending() {
         beginPage("待確認短信", true);
-        addBody("無法可靠辨識的銀行短信已遮蔽帳戶及餘額，只保存在本機，不計入統計。");
+        addBody("無法確認的通知已遮蔽敏感資料，只保存在本機，不會自動計入支出。");
         List<LedgerDatabase.Pending> items = database.pendingItems();
-        if (items.isEmpty()) addBody("目前沒有待確認記錄");
+        if (items.isEmpty()) {
+            LinearLayout empty = addPanel();
+            addEmptyState(empty, "目前沒有待確認項目", "收到無法可靠辨識的財務通知時，會列在這裡。");
+        }
         for (LedgerDatabase.Pending item : items) {
-            LinearLayout card = verticalCard();
-            card.addView(text(item.bank + " · " + formatDate(item.receivedAt), 14));
-            card.addView(text(item.message, 15));
-            Button create = button("手動建立記錄");
+            LinearLayout card = addPanel();
+            TextView subtitle = text(item.bank + "  ·  " + formatDateTime(item.receivedAt), 13);
+            subtitle.setTextColor(color(R.color.ledger_muted));
+            card.addView(subtitle);
+            TextView message = text(item.message, 15);
+            LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            messageParams.topMargin = dp(8);
+            card.addView(message, messageParams);
+            Button create = secondaryButton("手動建立記錄");
             create.setOnClickListener(v -> editEntry(null, item.id));
-            card.addView(create);
-            Button discard = button("忽略此短信");
+            card.addView(create, wrapMatch());
+            Button discard = textButton("忽略此通知");
             discard.setOnClickListener(v -> {
                 database.deletePending(item.id);
                 showPending();
             });
-            card.addView(discard);
-            root.addView(card);
+            card.addView(discard, wrapMatch());
         }
     }
 
     private void showSettings() {
         beginPage("設定與匯出", true);
         String smsPackage = Telephony.Sms.getDefaultSmsPackage(this);
-        addSectionTitle("短信通知");
-        addBody("預設短信 App：" + (smsPackage == null ? "未設定" : smsPackage));
-        addBody("只處理預設短信 App 中可見的銀行通知；不讀取短信收件箱。");
-        addBody("通知使用權可接收所有 App 通知，但本 App 只檢查此短信 App，其他通知不儲存。");
-        addAction("開啟通知使用權設定", () ->
-                startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
-        addBody("授權狀態：" + (hasNotificationAccess() ? "已開啟" : "尚未開啟"));
+        addSectionTitle("通知診斷");
+        LinearLayout diagnostics = addPanel();
+        addKeyValueRow(diagnostics, "通知使用權", hasNotificationAccess() ? "已授權" : "未授權", true);
+        addKeyValueRow(diagnostics, "監聽服務", MonitoringState.isConnected(this)
+                ? "系統已連接" : "未連接／尚無記錄", true);
+        addKeyValueRow(diagnostics, "最近連接", formatLastSeen(MonitoringState.lastConnected(this)), true);
+        addKeyValueRow(diagnostics, "預設短信 App", smsPackage == null ? "未設定" : smsPackage, true);
+        addKeyValueRow(diagnostics, "最近短信通知", formatLastSeen(MonitoringState.lastSms(this)), true);
+        addKeyValueRow(diagnostics, "最近八達通通知", formatLastSeen(MonitoringState.lastOctopus(this)), true);
+        addKeyValueRow(diagnostics, "成功通知", notificationsEnabled() ? "已開啟" : "未開啟", false);
+        addBody(diagnostics, "只檢查預設短信 App 的財務通知及八達通通知；其他 App 通知不保存。格式未知的內容會先遮蔽敏感資料，再放入待確認。");
+        addAction(diagnostics, "開啟通知使用權設定", () -> {
+            refreshSettingsOnResume = true;
+            startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+        });
+        addAction(diagnostics, "開啟通知顯示權限設定", this::requestNotificationPermission);
 
-        addSectionTitle("資料");
-        addAction("匯出全部記錄為 CSV", this::startCsvExport);
-        addAction("管理消費類別", this::showCategories);
-        addBody("資料只存在此手機；系統雲端備份已停用。CSV 僅在你選擇匯出位置時建立。");
-        addBody("如通知未顯示短信正文，請在短信 App 開啟通知內容預覽，並允許本 App 在背景執行。");
+        addSectionTitle("背景執行");
+        LinearLayout background = addPanel();
+        addBody(background, "MagicOS 可能暫停背景通知監聽。請在「設定 → 電池 → 應用程式啟動管理」允許本地記帳自動啟動、關聯啟動及背景活動。不同版本設定名稱可能不同。");
+        addBody(background, "通知服務由 Android 管理；App 不使用常駐前景服務，也無法保證系統永不暫停。");
+        addAction(background, "開啟本 App 系統設定", () -> {
+            refreshSettingsOnResume = true;
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        });
+
+        addSectionTitle("資料與隱私");
+        LinearLayout data = addPanel();
+        addBody(data, "資料只存在此手機，系統雲端備份已停用。App 不要求解鎖；任何能操作手機的人都可以查看記錄。");
+        addBody(data, "成功通知包含交易明細，鎖定畫面會隱藏內容。請在系統設定允許通知，並開啟短信正文預覽。");
+        addAction(data, "管理消費類別", this::showCategories);
+        addAction(data, "匯出全部記錄為 CSV", this::startCsvExport);
     }
 
     private void showCategories() {
         beginPage("管理類別", true);
-        addAction("新增類別", () -> categoryDialog(null));
+        addPrimaryAction("＋  新增類別", () -> categoryDialog(null));
         for (String category : database.categories()) {
             boolean builtIn = LedgerDatabase.isDefaultCategory(category);
-            TextView item = text(category + (builtIn ? "（內建）" : ""), 16);
-            item.setPadding(dp(12), dp(14), dp(12), dp(14));
-            item.setBackgroundResource(android.R.drawable.list_selector_background);
+            LinearLayout item = addPanel();
+            TextView name = text(category, 16);
+            name.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            item.addView(name);
+            TextView hint = text(builtIn ? "內建類別" : "點擊修改 · 長按刪除", 13);
+            hint.setTextColor(color(R.color.ledger_muted));
+            item.addView(hint);
             item.setOnClickListener(v -> {
                 if (builtIn) Toast.makeText(this, "內建類別不可改名", Toast.LENGTH_SHORT).show();
                 else categoryDialog(category);
@@ -299,7 +333,6 @@ public final class MainActivity extends Activity {
                 } else Toast.makeText(this, "內建類別不可刪除", Toast.LENGTH_SHORT).show();
                 return true;
             });
-            root.addView(item);
         }
         addBody("可新增、改名及刪除自訂類別；內建類別會保留。");
     }
@@ -309,9 +342,7 @@ public final class MainActivity extends Activity {
             Toast.makeText(this, "內建類別不可改名", Toast.LENGTH_SHORT).show();
             return;
         }
-        EditText input = new EditText(this);
-        input.setSingleLine(true);
-        input.setHint("類別名稱");
+        EditText input = field("類別名稱", InputType.TYPE_CLASS_TEXT);
         if (oldName != null) input.setText(oldName);
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(oldName == null ? "新增類別" : "修改類別")
@@ -350,7 +381,7 @@ public final class MainActivity extends Activity {
         EditText merchant = field("商戶／對象", InputType.TYPE_CLASS_TEXT);
         EditText date = field("日期 yyyy-MM-dd", InputType.TYPE_CLASS_DATETIME);
         Spinner currency = spinner(new String[]{"HKD 港幣", "CNY 人民幣"});
-        Spinner type = spinner(new String[]{"消費", "轉賬", "取現", "手續費"});
+        Spinner type = spinner(new String[]{"消費", "轉賬", "取現", "手續費", "八達通加值"});
         Spinner category = spinner(database.categories().toArray(new String[0]));
         if (existing != null) {
             amount.setText(money(existing.amountMinor));
@@ -366,6 +397,7 @@ public final class MainActivity extends Activity {
         addField(form, "金額", amount);
         addField(form, "商戶／對象", merchant);
         addField(form, "日期", date);
+        if (existing != null) addBody(form, "只修改日期，原本的時分會保留。");
         addField(form, "幣種", currency);
         addField(form, "類型", type);
         addField(form, "類別", category);
@@ -384,15 +416,20 @@ public final class MainActivity extends Activity {
                             .setScale(2).movePointRight(2).longValueExact();
                     if (cents <= 0) throw new IllegalArgumentException();
                     LocalDate localDate = LocalDate.parse(date.getText().toString().trim(), DATE_FORMAT);
-                    long timestamp = localDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli();
+                    long timestamp = existing == null
+                            ? localDate.atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                            : TransactionDateTime.onDatePreservingTime(
+                                    localDate, existing.transactionAt, ZoneId.systemDefault());
                     String typeValue = typeValue(type.getSelectedItemPosition());
                     String categoryValue = category.getSelectedItem().toString();
                     String currencyValue = currency.getSelectedItemPosition() == 0 ? "HKD" : "CNY";
                     String merchantValue = merchant.getText().toString().trim();
                     if (merchantValue.isEmpty()) merchantValue = "未提供商戶";
                     if (existing == null) {
-                        database.addTransaction("手動", currencyValue, typeValue, categoryValue,
-                                merchantValue, cents, timestamp);
+                        if (database.addTransaction("手動", currencyValue, typeValue, categoryValue,
+                                merchantValue, cents, timestamp)) {
+                            LedgerNotifications.showSaved(this, "手動", currencyValue, cents, merchantValue);
+                        }
                     } else {
                         existing.currency = currencyValue;
                         existing.type = typeValue;
@@ -462,14 +499,20 @@ public final class MainActivity extends Activity {
                 new ComponentName(this, SmsNotificationListener.class));
     }
 
+    private boolean notificationsEnabled() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        return manager != null && manager.areNotificationsEnabled();
+    }
+
     private void beginPage(String title, boolean showBack) {
         root = vertical();
-        root.setPadding(dp(16), dp(16), dp(16), dp(20));
+        root.setPadding(dp(20), dp(14), dp(20), dp(24));
+        root.setBackgroundColor(color(R.color.ledger_background));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-                view.setPadding(dp(16) + bars.left, dp(16) + bars.top,
-                        dp(16) + bars.right, dp(20) + bars.bottom);
+                view.setPadding(dp(20) + bars.left, dp(14) + bars.top,
+                        dp(20) + bars.right, dp(24) + bars.bottom);
             }
             return insets;
         });
@@ -478,31 +521,161 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
         if (showBack) {
-            Button back = button("‹  返回");
+            Button back = secondaryButton("‹  返回");
             back.setOnClickListener(v -> showHome());
-            root.addView(back);
+            root.addView(back, wrapMatch());
         }
         TextView heading = text(title, 24);
-        heading.setPadding(0, dp(8), 0, dp(16));
+        heading.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading.setTextColor(color(R.color.ledger_green_dark));
+        heading.setPadding(0, dp(10), 0, dp(2));
         root.addView(heading);
     }
 
     private void addAction(String label, Runnable action) {
-        Button button = button(label);
-        button.setOnClickListener(v -> action.run());
-        root.addView(button);
+        Button actionButton = secondaryButton(label);
+        actionButton.setOnClickListener(v -> action.run());
+        root.addView(actionButton, wrapMatch());
+    }
+
+    private void addPrimaryAction(String label, Runnable action) {
+        Button actionButton = button(label);
+        actionButton.setOnClickListener(v -> action.run());
+        root.addView(actionButton, wrapMatch());
     }
 
     private void addSectionTitle(String value) {
         TextView title = text(value, 18);
-        title.setPadding(0, dp(18), 0, dp(4));
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setPadding(0, dp(22), 0, dp(10));
         root.addView(title);
     }
 
     private void addBody(String value) {
-        TextView body = text(value, 15);
-        body.setPadding(0, dp(6), 0, dp(6));
+        TextView body = text(value, 14);
+        body.setTextColor(color(R.color.ledger_muted));
+        body.setPadding(0, dp(4), 0, dp(8));
         root.addView(body);
+    }
+
+    private void addBody(LinearLayout container, String value) {
+        TextView body = text(value, 14);
+        body.setTextColor(color(R.color.ledger_muted));
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.topMargin = dp(8);
+        container.addView(body, params);
+    }
+
+    private void addAction(LinearLayout container, String label, Runnable action) {
+        Button actionButton = secondaryButton(label);
+        actionButton.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.topMargin = dp(10);
+        container.addView(actionButton, params);
+    }
+
+    private LinearLayout addPanel() {
+        LinearLayout panel = vertical();
+        panel.setPadding(dp(16), dp(14), dp(16), dp(14));
+        panel.setBackground(rounded(color(R.color.ledger_card), dp(20),
+                color(R.color.ledger_outline), dp(1)));
+        panel.setElevation(dp(2));
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.bottomMargin = dp(12);
+        root.addView(panel, params);
+        return panel;
+    }
+
+    private View summaryCard(String label, String currency, long amountMinor, int backgroundColor) {
+        LinearLayout card = vertical();
+        card.setPadding(dp(15), dp(15), dp(12), dp(16));
+        card.setBackground(rounded(color(backgroundColor), dp(20), Color.TRANSPARENT, 0));
+        TextView title = text(label, 13);
+        title.setTextColor(color(R.color.ledger_muted));
+        card.addView(title);
+        TextView amount = text(currencySymbol(currency) + money(amountMinor), 20);
+        amount.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        amount.setTextColor(color(R.color.ledger_green_dark));
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.topMargin = dp(8);
+        card.addView(amount, params);
+        return card;
+    }
+
+    private void addKeyValueRow(LinearLayout container, String label, String value, boolean divider) {
+        addKeyValueRow(container, label, value, divider, null);
+    }
+
+    private void addKeyValueRow(LinearLayout container, String label, String value,
+                                boolean divider, Runnable action) {
+        LinearLayout row = horizontal();
+        TextView left = text(label, 14);
+        left.setTextColor(color(R.color.ledger_muted));
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView right = text(value, 15);
+        right.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        row.addView(right);
+        if (action != null) {
+            TextView arrow = text("›", 22);
+            arrow.setTextColor(color(R.color.ledger_muted));
+            LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            arrowParams.leftMargin = dp(8);
+            row.addView(arrow, arrowParams);
+            row.setContentDescription("查看" + label + "記錄");
+            row.setFocusable(true);
+            row.setClickable(true);
+            row.setBackgroundResource(android.R.drawable.list_selector_background);
+            row.setOnClickListener(v -> action.run());
+        }
+        container.addView(row, wrapMatch());
+        if (divider) {
+            View separator = new View(this);
+            separator.setBackgroundColor(color(R.color.ledger_outline));
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            params.topMargin = dp(11);
+            params.bottomMargin = dp(11);
+            container.addView(separator, params);
+        }
+    }
+
+    private void addEmptyState(LinearLayout container, String title, String subtitle) {
+        TextView emptyTitle = text(title, 17);
+        emptyTitle.setGravity(Gravity.CENTER);
+        emptyTitle.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        container.addView(emptyTitle, wrapMatch());
+        TextView emptySubtitle = text(subtitle, 14);
+        emptySubtitle.setGravity(Gravity.CENTER);
+        emptySubtitle.setTextColor(color(R.color.ledger_muted));
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.topMargin = dp(7);
+        container.addView(emptySubtitle, params);
+    }
+
+    private void addActionGrid(String[] labels, Runnable[] actions) {
+        for (int i = 0; i < labels.length; i += 2) {
+            LinearLayout row = horizontal();
+            for (int column = 0; column < 2 && i + column < labels.length; column++) {
+                final int index = i + column;
+                Button tile = secondaryButton(labels[index]);
+                tile.setMinHeight(dp(62));
+                tile.setOnClickListener(v -> actions[index].run());
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+                params.setMargins(column == 0 ? 0 : dp(7), dp(3), column == 0 ? dp(7) : 0, dp(3));
+                row.addView(tile, params);
+            }
+            root.addView(row, wrapMatch());
+        }
+    }
+
+    private TextView chip(String label) {
+        TextView view = text(label, 12);
+        view.setTextColor(color(R.color.ledger_green_dark));
+        view.setPadding(dp(10), dp(5), dp(10), dp(5));
+        view.setBackground(rounded(color(R.color.ledger_green_soft), dp(20), Color.TRANSPARENT, 0));
+        return view;
     }
 
     private LinearLayout vertical() {
@@ -518,23 +691,60 @@ public final class MainActivity extends Activity {
         return layout;
     }
 
-    private LinearLayout verticalCard() {
-        LinearLayout card = vertical();
-        card.setPadding(dp(12), dp(8), dp(12), dp(8));
-        card.setBackgroundResource(android.R.drawable.dialog_holo_light_frame);
-        return card;
-    }
-
     private TextView text(String value, int sizeSp) {
         TextView view = new TextView(this);
         view.setText(value);
         view.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp);
+        view.setTextColor(color(R.color.ledger_ink));
         return view;
     }
 
     private Button button(String value) {
         Button button = new Button(this);
         button.setText(value);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setMinHeight(dp(48));
+        button.setPadding(dp(16), dp(10), dp(16), dp(10));
+        button.setBackground(rounded(color(R.color.ledger_green), dp(16), Color.TRANSPARENT, 0));
+        button.setTextColor(Color.WHITE);
+        return button;
+    }
+
+    private Button secondaryButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        button.setMinHeight(dp(48));
+        button.setPadding(dp(14), dp(9), dp(14), dp(9));
+        button.setBackground(rounded(color(R.color.ledger_green_soft), dp(16),
+                color(R.color.ledger_outline), dp(1)));
+        button.setTextColor(color(R.color.ledger_green_dark));
+        return button;
+    }
+
+    private Button textButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setAllCaps(false);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        button.setTextColor(color(R.color.ledger_muted));
+        button.setBackgroundColor(Color.TRANSPARENT);
+        return button;
+    }
+
+    private Button iconButton(String value) {
+        Button button = new Button(this);
+        button.setText(value);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 25);
+        button.setTextColor(color(R.color.ledger_green_dark));
+        button.setMinWidth(dp(48));
+        button.setMinHeight(dp(48));
+        button.setPadding(0, 0, 0, dp(3));
+        button.setBackground(rounded(color(R.color.ledger_green_soft), dp(16), Color.TRANSPARENT, 0));
         return button;
     }
 
@@ -543,11 +753,19 @@ public final class MainActivity extends Activity {
         field.setSingleLine(true);
         field.setHint(hint);
         field.setInputType(inputType);
+        field.setTextColor(color(R.color.ledger_ink));
+        field.setHintTextColor(color(R.color.ledger_muted));
+        field.setPadding(dp(14), dp(11), dp(14), dp(11));
+        field.setBackground(rounded(color(R.color.ledger_card), dp(14),
+                color(R.color.ledger_outline), dp(1)));
         return field;
     }
 
     private Spinner spinner(String[] options) {
         Spinner spinner = new Spinner(this);
+        spinner.setPadding(dp(10), dp(8), dp(10), dp(8));
+        spinner.setBackground(rounded(color(R.color.ledger_card), dp(14),
+                color(R.color.ledger_outline), dp(1)));
         ArrayAdapter<String> adapter = new ArrayAdapter<>(this,
                 android.R.layout.simple_spinner_item, options);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -557,9 +775,30 @@ public final class MainActivity extends Activity {
 
     private void addField(LinearLayout form, String label, View field) {
         TextView title = text(label, 13);
-        title.setPadding(dp(4), dp(6), 0, 0);
+        title.setTextColor(color(R.color.ledger_muted));
+        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        title.setPadding(dp(4), dp(8), 0, dp(2));
         form.addView(title);
-        form.addView(field);
+        LinearLayout.LayoutParams params = wrapMatch();
+        params.bottomMargin = dp(4);
+        form.addView(field, params);
+    }
+
+    private GradientDrawable rounded(int fillColor, int radius, int strokeColor, int strokeWidth) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fillColor);
+        drawable.setCornerRadius(radius);
+        if (strokeWidth > 0) drawable.setStroke(strokeWidth, strokeColor);
+        return drawable;
+    }
+
+    private int color(int resource) {
+        return getResources().getColor(resource);
+    }
+
+    private LinearLayout.LayoutParams wrapMatch() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
     }
 
     private long monthStart(YearMonth month) {
@@ -574,6 +813,10 @@ public final class MainActivity extends Activity {
         return Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).format(DATE_TIME_FORMAT);
     }
 
+    private String formatLastSeen(long millis) {
+        return millis <= 0 ? "尚未收到" : formatDateTime(millis);
+    }
+
     private String money(long minorUnits) {
         return MONEY_FORMAT.format(minorUnits / 100.0);
     }
@@ -582,11 +825,16 @@ public final class MainActivity extends Activity {
         return currency.equals("HKD") ? "港幣" : "人民幣";
     }
 
+    private String currencySymbol(String currency) {
+        return currency.equals("HKD") ? "HK$ " : "¥ ";
+    }
+
     private String typeName(String type) {
         switch (type) {
             case BankSmsParser.TRANSFER: return "轉賬";
             case BankSmsParser.WITHDRAWAL: return "取現";
             case BankSmsParser.FEE: return "手續費";
+            case BankSmsParser.OCTOPUS_TOPUP: return "八達通加值";
             default: return "消費";
         }
     }
@@ -596,6 +844,7 @@ public final class MainActivity extends Activity {
             case 1: return BankSmsParser.TRANSFER;
             case 2: return BankSmsParser.WITHDRAWAL;
             case 3: return BankSmsParser.FEE;
+            case 4: return BankSmsParser.OCTOPUS_TOPUP;
             default: return BankSmsParser.EXPENSE;
         }
     }
@@ -604,6 +853,7 @@ public final class MainActivity extends Activity {
         if (type.equals(BankSmsParser.TRANSFER)) return 1;
         if (type.equals(BankSmsParser.WITHDRAWAL)) return 2;
         if (type.equals(BankSmsParser.FEE)) return 3;
+        if (type.equals(BankSmsParser.OCTOPUS_TOPUP)) return 4;
         return 0;
     }
 

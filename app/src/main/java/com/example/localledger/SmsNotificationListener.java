@@ -1,6 +1,8 @@
 package com.example.localledger;
 
 import android.app.Notification;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
@@ -18,29 +20,75 @@ public final class SmsNotificationListener extends NotificationListenerService {
     public void onCreate() {
         super.onCreate();
         database = new LedgerDatabase(this);
+        LedgerNotifications.ensureChannel(this);
+    }
+
+    @Override
+    public void onListenerConnected() {
+        super.onListenerConnected();
+        MonitoringState.setConnected(this, true, System.currentTimeMillis());
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        MonitoringState.setConnected(this, false, 0);
+        requestRebind(new android.content.ComponentName(this, SmsNotificationListener.class));
     }
 
     @Override
     public void onNotificationPosted(StatusBarNotification statusBarNotification) {
         String smsPackage = Telephony.Sms.getDefaultSmsPackage(this);
-        if (smsPackage == null || !smsPackage.equals(statusBarNotification.getPackageName())) return;
-
-        Notification notification = statusBarNotification.getNotification();
-        String message = notificationText(notification);
-        if (message.isEmpty() || !BankSmsParser.looksLikeBankMessage(message)) return;
-        if (isRefundOrReversal(message)) return;
+        String packageName = statusBarNotification.getPackageName();
+        boolean smsNotification = smsPackage != null && smsPackage.equals(packageName);
+        boolean octopusNotification = !smsNotification && isOctopusPackage(packageName);
+        if (!smsNotification && !octopusNotification) return;
 
         long receivedAt = statusBarNotification.getPostTime();
-        BankSmsParser.ParsedTransaction parsed = BankSmsParser.parse(message, receivedAt);
-        if (parsed != null) {
-            database.addParsed(parsed, message);
-        } else {
-            database.addPending(bankName(message), BankSmsParser.sanitize(message), receivedAt);
+        if (smsNotification) MonitoringState.recordSms(this, receivedAt);
+        else MonitoringState.recordOctopus(this, receivedAt);
+
+        String message = notificationText(statusBarNotification.getNotification());
+        if (message.isEmpty()) return;
+        if (smsNotification) {
+            if (!BankSmsParser.looksLikeFinancialNotification(message) || isRefundOrReversal(message)) return;
+            recordOrPend(message, BankSmsParser.sourceName(message), receivedAt, false);
+            return;
+        }
+        if (message.isEmpty() || !BankSmsParser.looksLikeOctopusEvent(message)
+                || isRefundOrReversal(message)) return;
+        recordOrPend(message, "八達通", receivedAt, true);
+    }
+
+    private void recordOrPend(String message, String source, long receivedAt, boolean octopus) {
+        BankSmsParser.ParsedTransaction parsed = octopus
+                ? BankSmsParser.parseOctopus(message, receivedAt)
+                : BankSmsParser.parse(message, receivedAt);
+        if (parsed == null) {
+            database.addPending(source, BankSmsParser.sanitize(message), receivedAt);
+            return;
+        }
+        if (database.addParsed(parsed, message)) {
+            LedgerNotifications.showSaved(this, source, parsed.currency, parsed.amountMinor, parsed.merchant);
+        }
+    }
+
+    private boolean isOctopusPackage(String packageName) {
+        try {
+            ApplicationInfo info = getPackageManager().getApplicationInfo(packageName, 0);
+            CharSequence label = getPackageManager().getApplicationLabel(info);
+            String appLabel = label == null ? "" : label.toString().toLowerCase(Locale.ROOT);
+            String identifier = packageName.toLowerCase(Locale.ROOT);
+            return appLabel.contains("八達通") || appLabel.contains("八达通")
+                    || appLabel.contains("octopus") || identifier.contains("octopus");
+        } catch (PackageManager.NameNotFoundException exception) {
+            return packageName.toLowerCase(Locale.ROOT).contains("octopus");
         }
     }
 
     @Override
     public void onDestroy() {
+        MonitoringState.setConnected(this, false, 0);
         if (database != null) database.close();
         super.onDestroy();
     }
@@ -76,13 +124,9 @@ public final class SmsNotificationListener extends NotificationListenerService {
         String lower = message.toLowerCase(Locale.ROOT);
         return lower.contains("退款") || lower.contains("撤销") || lower.contains("撤銷")
                 || lower.contains("退貨") || lower.contains("退货")
-                || lower.contains("冲正") || lower.contains("沖正");
+                || lower.contains("冲正") || lower.contains("沖正")
+                || lower.contains("refund") || lower.contains("reversal")
+                || lower.contains("cancelled");
     }
 
-    private String bankName(String message) {
-        String lower = message.toLowerCase(Locale.ROOT);
-        if (lower.contains("港元") || lower.contains("hkd") || lower.contains("中銀香港")
-                || lower.contains("中银香港")) return "中銀香港";
-        return "工商銀行";
-    }
 }

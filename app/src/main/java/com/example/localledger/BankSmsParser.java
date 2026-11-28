@@ -15,9 +15,25 @@ final class BankSmsParser {
     static final String TRANSFER = "TRANSFER";
     static final String WITHDRAWAL = "WITHDRAWAL";
     static final String FEE = "FEE";
+    static final String OCTOPUS_TOPUP = "OCTOPUS_TOPUP";
 
     private static final Pattern HK_AMOUNT = Pattern.compile(
-            "(?:港元|HKD)\\s*([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+            "(?:港元|港幣|HKD)[\\s:：]*\\$?([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern MERCHANT_LABEL = Pattern.compile(
+            "(?:(?:商戶|商店|商户|Merchant)\\s*[:：]\\s*|\\bAt\\s+)" +
+                    "(.+?)(?:[。,.，;；|]|$)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern OCTOPUS_CONTEXT_AMOUNT = Pattern.compile(
+            "(?:加值|增值|消費|消费|付款|支付|交易|車費|车费|交通|扣款|Transfer|top.?up|add\\s+value)" +
+                    "[^\\d]{0,40}(?:HKD|港元|港幣)[\\s:：]*\\$?([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern OCTOPUS_PLACE_PAYMENT = Pattern.compile(
+            "在\\s*([^\\s:：，,;；]+)\\s+支付\\s+(?:HKD|港元|港幣)[\\s:：]*\\$?" +
+                    "([0-9][0-9,]*(?:\\.\\d{1,2})?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern GENERIC_FINANCIAL_ENGLISH = Pattern.compile(
+            "\\b(?:purchase|payment|paid|spent|debit|transfer|withdrawal|cash withdrawal|fee|top.?up|reload)\\b",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ICBC_AMOUNT = Pattern.compile(
             "(?:支出|扣款|转出|轉出|转账|轉賬|提款|取款|提现|現金提取|手續費|手续费)[^0-9]{0,100}" +
@@ -28,10 +44,15 @@ final class BankSmsParser {
     private static final Pattern ACCOUNT = Pattern.compile(
             "(尾号|尾碼|卡号|卡號|账号|帳號|账户|賬戶)\\s*[0-9*Xx…·-]{2,}" +
                     "(?:\\s+[0-9*Xx…·-]{2,})*");
+    private static final Pattern ENGLISH_ACCOUNT = Pattern.compile(
+            "(?i)\\b(?:account|card)(?:\\s+(?:number|no\\.?|ending(?:\\s+in)?))?\\s*[:#-]?\\s*[0-9*Xx…·-]{2,}" +
+                    "(?:\\s+[0-9*Xx…·-]{2,})*");
     private static final Pattern LONG_NUMBER = Pattern.compile("\\d{6,}");
     private static final Pattern BALANCE = Pattern.compile(
             "(余额|餘額)\\s*[0-9][0-9,]*(?:\\.\\d{1,2})?\\s*(?:元|港元|HKD|CNY)?",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern ENGLISH_BALANCE = Pattern.compile(
+            "(?i)\\b(?:available\\s+)?balance\\s*[:：]?\\s*(?:HKD|CNY|RMB|USD)?\\s*\\$?[0-9][0-9,]*(?:\\.\\d{1,2})?");
 
     private BankSmsParser() {}
 
@@ -40,7 +61,7 @@ final class BankSmsParser {
 
         String bank;
         String currency;
-        if (containsAny(message, "港元", "HKD", "中銀香港", "中银香港")) {
+        if (containsAny(message, "中銀香港", "中银香港", "香港中銀", "香港中银", "BOC Hong Kong")) {
             bank = "中銀香港";
             currency = "HKD";
         } else if (containsAny(message, "工商銀行", "工商银行", "ICBC")) {
@@ -74,16 +95,88 @@ final class BankSmsParser {
     }
 
     static boolean looksLikeBankMessage(String message) {
+        return looksLikeFinancialNotification(message);
+    }
+
+    static boolean looksLikeFinancialNotification(String message) {
         if (message == null) return false;
-        boolean knownBank = containsAny(message, "工商銀行", "工商银行", "ICBC", "中銀香港", "中银香港")
-                || containsAny(message, "港元", "HKD");
-        return knownBank && isOutbound(message);
+        return isOutbound(message) || GENERIC_FINANCIAL_ENGLISH.matcher(message).find();
+    }
+
+    static String sourceName(String message) {
+        if (containsAny(message, "中銀香港", "中银香港", "香港中銀", "香港中银", "BOC Hong Kong")) {
+            return "中銀香港";
+        }
+        if (containsAny(message, "工商銀行", "工商银行", "ICBC")) return "工商銀行";
+        return "其他短信";
+    }
+
+    static ParsedTransaction parseOctopus(String message, long receivedAtMillis) {
+        if (message == null || !containsAny(message, "HKD", "港元", "港幣")) return null;
+
+        Matcher placePayment = OCTOPUS_PLACE_PAYMENT.matcher(message);
+        boolean hasPlacePayment = placePayment.find();
+        String place = hasPlacePayment ? placePayment.group(1).trim() : null;
+        String type;
+        String category;
+        if (containsAny(message, "自動增值", "自动增值", "增值", "加值", "top-up", "top up",
+                "reload", "add value")) {
+            type = OCTOPUS_TOPUP;
+            category = "八達通加值";
+        } else if (containsAny(message, "退款", "退回", "取消", "撤銷", "撤销", "refund", "reversal")) {
+            return null;
+        } else if (containsAny(message, "轉賬", "轉帳", "轉出", "转账", "转出", "transfer")) {
+            if (!containsAny(message, "轉出", "转出", "至", "給", "给", "to ", "sent")) return null;
+            type = TRANSFER;
+            category = "轉賬";
+        } else if (containsAny(message, "交通", "車費", "车费", "乘車", "乘车", "搭車", "搭车",
+                "車資", "车资", "公交", "小巴", "巴士", "transit", "transport", "fare", "journey")
+                || (place != null && isTransitPlace(place))) {
+            type = EXPENSE;
+            category = "交通";
+        } else if (place != null && isDiningPlace(place)) {
+            type = EXPENSE;
+            category = "餐飲";
+        } else if (containsAny(message, "消費", "消费", "購物", "购物", "付款", "支付",
+                "交易", "扣款", "purchase", "payment", "paid", "spent", "merchant")) {
+            type = EXPENSE;
+            category = "購物";
+        } else {
+            return null;
+        }
+
+        Matcher amountMatcher = hasPlacePayment ? placePayment : octopusAmountMatcher(message);
+        if (amountMatcher == null) return null;
+        long amountMinor;
+        try {
+            String amountText = amountMatcher.group(hasPlacePayment ? 2 : 1);
+            amountMinor = new BigDecimal(amountText.replace(",", ""))
+                    .setScale(2).movePointRight(2).longValueExact();
+        } catch (ArithmeticException | NumberFormatException exception) {
+            return null;
+        }
+        if (amountMinor <= 0) return null;
+
+        return new ParsedTransaction("八達通", "HKD", type, category,
+                place == null ? extractOctopusMerchant(message) : place,
+                amountMinor, parseDate(message, receivedAtMillis));
+    }
+
+    static boolean looksLikeOctopusEvent(String message) {
+        if (!containsAny(message, "HKD", "港元", "港幣")) return false;
+        return looksLikeFinancialNotification(message)
+                || containsAny(message, "增值", "加值", "車費", "车费", "交通", "乘車", "乘车",
+                "搭車", "搭车", "車資", "车资", "消費", "消费", "購物", "购物", "付款",
+                "支付", "交易", "扣款", "轉賬", "轉帳", "转账", "top-up", "top up", "reload",
+                "add value", "refund");
     }
 
     static String sanitize(String message) {
         if (message == null) return "";
         String clean = ACCOUNT.matcher(message).replaceAll("$1[已遮蔽]");
+        clean = ENGLISH_ACCOUNT.matcher(clean).replaceAll("[redacted account]");
         clean = BALANCE.matcher(clean).replaceAll("$1[已遮蔽]");
+        clean = ENGLISH_BALANCE.matcher(clean).replaceAll("balance [redacted]");
         clean = LONG_NUMBER.matcher(clean).replaceAll("[已遮蔽]");
         return clean.length() > 500 ? clean.substring(0, 500) : clean;
     }
@@ -103,8 +196,40 @@ final class BankSmsParser {
     private static boolean isOutbound(String message) {
         return containsAny(message, "支出", "扣款", "消費", "消费", "簽賬", "签账",
                 "自動轉賬", "自动转账", "轉出", "转出", "提款", "取款", "取現", "取现",
-                "提现", "現金提取", "手續費", "手续费", "服務費", "服务费")
+                "提现", "現金提取", "手續費", "手续费", "服務費", "服务费",
+                "扣帳", "扣账", "付款", "支付")
                 || (containsAny(message, "轉賬", "轉帳", "转账") && message.contains("至"));
+    }
+
+    private static Matcher octopusAmountMatcher(String message) {
+        Matcher contextual = OCTOPUS_CONTEXT_AMOUNT.matcher(message);
+        if (contextual.find()) return contextual;
+
+        Matcher allAmounts = HK_AMOUNT.matcher(message);
+        if (!allAmounts.find()) return null;
+        if (allAmounts.find()) return null;
+        Matcher single = HK_AMOUNT.matcher(message);
+        single.find();
+        return single;
+    }
+
+    private static String extractOctopusMerchant(String message) {
+        Matcher labeled = MERCHANT_LABEL.matcher(message);
+        if (labeled.find()) return labeled.group(1).trim();
+        Matcher parenthetical = PARENTHETICAL.matcher(message);
+        while (parenthetical.find()) {
+            String value = parenthetical.group(1) != null ? parenthetical.group(1) : parenthetical.group(2);
+            if (value != null && !value.isEmpty()) return value.trim();
+        }
+        return "八達通交易";
+    }
+
+    private static boolean isTransitPlace(String place) {
+        return containsAny(place, "小巴", "巴士", "地鐵", "港鐵", "的士", "公交", "交通", "車站", "车站");
+    }
+
+    private static boolean isDiningPlace(String place) {
+        return containsAny(place, "餐飲", "餐饮", "食肆", "餐廳", "餐厅", "咖啡", "茶餐廳", "茶餐厅");
     }
 
     private static long parseDate(String message, long receivedAtMillis) {
@@ -152,6 +277,7 @@ final class BankSmsParser {
 
     private static String defaultCategory(String type, String merchant) {
         if (type.equals(TRANSFER)) return "轉賬";
+        if (type.equals(OCTOPUS_TOPUP)) return "八達通加值";
         if (type.equals(WITHDRAWAL)) return "取現";
         if (type.equals(FEE)) return "手續費";
         String value = merchant.toLowerCase(Locale.ROOT);

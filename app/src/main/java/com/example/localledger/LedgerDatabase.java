@@ -14,10 +14,10 @@ import java.util.UUID;
 
 final class LedgerDatabase extends SQLiteOpenHelper {
     private static final String DATABASE_NAME = "ledger.db";
-    private static final int DATABASE_VERSION = 1;
+    private static final int DATABASE_VERSION = 2;
     static final String[] DEFAULT_CATEGORIES = {
             "餐飲", "交通", "購物", "娛樂", "生活", "醫療", "旅遊", "其他",
-            "轉賬", "取現", "手續費"
+            "轉賬", "取現", "手續費", "八達通加值"
     };
 
     LedgerDatabase(Context context) {
@@ -50,12 +50,18 @@ final class LedgerDatabase extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unsupported database upgrade: " + oldVersion + " -> " + newVersion);
+        if (oldVersion < 2) {
+            ContentValues values = new ContentValues();
+            values.put("name", "八達通加值");
+            db.insertWithOnConflict("categories", null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        }
     }
 
     synchronized boolean addParsed(BankSmsParser.ParsedTransaction parsed, String sourceMessage) {
         String normalizedMessage = sourceMessage == null ? "" : sourceMessage.trim().replaceAll("\\s+", " ");
-        return insertTransaction(parsed.bank, parsed.currency, parsed.type, parsed.category,
+        String category = parsed.category;
+        if (!categories().contains(category)) addCategory(category);
+        return insertTransaction(parsed.bank, parsed.currency, parsed.type, category,
                 parsed.merchant, parsed.amountMinor, parsed.transactionAt,
                 fingerprint(parsed.bank, normalizedMessage));
     }

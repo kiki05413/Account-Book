@@ -1,0 +1,12 @@
+<resources>
+    <color name="ledger_green">#176B5B</color>
+    <color name="ledger_green_dark">#104C42</color>
+    <color name="ledger_green_soft">#E7F1EC</color>
+    <color name="ledger_gold">#D9A847</color>
+    <color name="ledger_gold_soft">#FFF3D9</color>
+    <color name="ledger_ink">#1D302B</color>
+    <color name="ledger_muted">#718078</color>
+    <color name="ledger_background">#F4F7F4</color>
+    <color name="ledger_card">#FFFFFF</color>
+    <color name="ledger_outline">#E1E9E3</color>
+</resources>

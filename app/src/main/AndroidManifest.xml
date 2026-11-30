@@ -26,5 +26,10 @@
                 <action android:name="android.service.notification.NotificationListenerService" />
             </intent-filter>
         </service>
+        <provider
+            android:name=".SummaryImageProvider"
+            android:authorities="${applicationId}.summary-images"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

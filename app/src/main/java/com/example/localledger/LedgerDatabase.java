@@ -129,6 +129,35 @@ final class LedgerDatabase extends SQLiteOpenHelper {
         return result;
     }
 
+    synchronized List<Entry> searchExpenses(String query) {
+        String term = query.trim();
+        if (term.isEmpty()) return new ArrayList<>();
+        List<Entry> result = new ArrayList<>();
+        String selection = "type=? AND (instr(lower(merchant), lower(?))>0 " +
+                "OR instr(lower(category), lower(?))>0 OR instr(lower(bank), lower(?))>0)";
+        String[] selectionArgs = {
+                BankSmsParser.EXPENSE, term, term, term
+        };
+        try (Cursor cursor = getReadableDatabase().query("transactions", null, selection, selectionArgs,
+                null, null, "transaction_at DESC, id DESC")) {
+            while (cursor.moveToNext()) result.add(entryFrom(cursor));
+        }
+        return result;
+    }
+
+    synchronized List<Entry> expenses(long start, long end) {
+        List<Entry> result = new ArrayList<>();
+        String selection = "type=? AND transaction_at>=? AND transaction_at<?";
+        String[] selectionArgs = {
+                BankSmsParser.EXPENSE, String.valueOf(start), String.valueOf(end)
+        };
+        try (Cursor cursor = getReadableDatabase().query("transactions", null, selection, selectionArgs,
+                null, null, "transaction_at DESC, id DESC")) {
+            while (cursor.moveToNext()) result.add(entryFrom(cursor));
+        }
+        return result;
+    }
+
     synchronized List<Pending> pendingItems() {
         List<Pending> result = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query(
@@ -163,6 +192,20 @@ final class LedgerDatabase extends SQLiteOpenHelper {
                         "WHERE transaction_at>=? AND transaction_at<? GROUP BY currency, category " +
                         "ORDER BY currency, SUM(amount_minor) DESC",
                 new String[]{String.valueOf(monthStart), String.valueOf(monthEnd)})) {
+            while (cursor.moveToNext()) {
+                result.add(new CategoryTotal(cursor.getString(0), cursor.getString(1), cursor.getLong(2)));
+            }
+        }
+        return result;
+    }
+
+    synchronized List<CategoryTotal> expenseCategoryTotals(long start, long end) {
+        List<CategoryTotal> result = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT currency, category, SUM(amount_minor) FROM transactions " +
+                        "WHERE type=? AND transaction_at>=? AND transaction_at<? " +
+                        "GROUP BY currency, category ORDER BY currency, SUM(amount_minor) DESC",
+                new String[]{BankSmsParser.EXPENSE, String.valueOf(start), String.valueOf(end)})) {
             while (cursor.moveToNext()) {
                 result.add(new CategoryTotal(cursor.getString(0), cursor.getString(1), cursor.getLong(2)));
             }

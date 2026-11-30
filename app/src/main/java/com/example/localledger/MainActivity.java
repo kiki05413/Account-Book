@@ -5,8 +5,10 @@ import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.Manifest;
 import android.content.ComponentName;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
@@ -24,6 +26,7 @@ import android.view.WindowInsets;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -33,6 +36,9 @@ import android.widget.Toast;
 import android.util.TypedValue;
 
 import java.io.OutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
 import java.text.DecimalFormatSymbols;
@@ -43,10 +49,12 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 
 public final class MainActivity extends Activity {
     private static final int EXPORT_REQUEST = 41;
     private static final int NOTIFICATION_PERMISSION_REQUEST = 42;
+    private static final int SUMMARY_IMAGE_REQUEST = 43;
     static final String ACTION_OPEN_HOME = "com.example.localledger.OPEN_HOME";
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
     private static final DateTimeFormatter DATE_TIME_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm");
@@ -56,6 +64,8 @@ public final class MainActivity extends Activity {
     private LinearLayout root;
     private YearMonth selectedMonth = YearMonth.now();
     private boolean refreshSettingsOnResume;
+    private Bitmap pendingSummaryBitmap;
+    private Bitmap summaryPreviewBitmap;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -95,6 +105,14 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (summaryPreviewBitmap != null && !summaryPreviewBitmap.isRecycled()) {
+            summaryPreviewBitmap.recycle();
+            summaryPreviewBitmap = null;
+        }
+        if (pendingSummaryBitmap != null && !pendingSummaryBitmap.isRecycled()) {
+            pendingSummaryBitmap.recycle();
+            pendingSummaryBitmap = null;
+        }
         if (database != null) database.close();
         super.onDestroy();
     }
@@ -109,6 +127,15 @@ public final class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == EXPORT_REQUEST && resultCode == RESULT_OK && data != null) {
             exportCsv(data.getData());
+        } else if (requestCode == SUMMARY_IMAGE_REQUEST) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null
+                    && pendingSummaryBitmap != null) {
+                saveSummaryImage(data.getData());
+            }
+            if (pendingSummaryBitmap != null && !pendingSummaryBitmap.isRecycled()) {
+                pendingSummaryBitmap.recycle();
+            }
+            pendingSummaryBitmap = null;
         }
     }
 
@@ -177,9 +204,11 @@ public final class MainActivity extends Activity {
 
         addSectionTitle("快速操作");
         addActionGrid(
-                new String[]{"記錄明細", "待確認短信", "新增記錄", "設定與匯出"},
+                new String[]{"記錄明細", "待確認短信", "新增記錄", "設定與匯出",
+                        "搜尋商戶／商品", "分享消費總結"},
                 new Runnable[]{this::showTransactions, this::showPending,
-                        () -> editEntry(null, -1), this::showSettings});
+                        () -> editEntry(null, -1), this::showSettings,
+                        () -> showSearch(""), this::showSummaryChooser});
     }
 
     private void showTransactions() {
@@ -202,37 +231,194 @@ public final class MainActivity extends Activity {
             if (filtered && (!categoryFilter.equals(entry.category)
                     || !currencyFilter.equals(entry.currency))) continue;
             visibleCount++;
-            LinearLayout card = addPanel();
-            LinearLayout row = horizontal();
-            TextView merchant = text(entry.merchant, 17);
-            merchant.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            row.addView(merchant, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            TextView amount = text(currencySymbol(entry.currency) + money(entry.amountMinor), 17);
-            amount.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
-            amount.setTextColor(color(R.color.ledger_green_dark));
-            row.addView(amount);
-            card.addView(row);
-
-            LinearLayout metadata = horizontal();
-            TextView tag = chip(typeName(entry.type) + " · " + entry.category);
-            metadata.addView(tag, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            TextView date = text(formatDateTime(entry.transactionAt), 13);
-            date.setTextColor(color(R.color.ledger_muted));
-            metadata.addView(date);
-            LinearLayout.LayoutParams metaParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            metaParams.topMargin = dp(8);
-            card.addView(metadata, metaParams);
-            TextView source = text(entry.bank, 12);
-            source.setTextColor(color(R.color.ledger_muted));
-            card.addView(source);
-            card.setOnClickListener(v -> editEntry(entry, -1));
+            addTransactionCard(entry);
         }
         if (visibleCount == 0) {
             LinearLayout empty = addPanel();
             addEmptyState(empty, "沒有符合的記錄",
                     filtered ? "這個月份沒有此類別的記錄。" : "本月新增的消費和轉賬會顯示在這裡。");
+        }
+    }
+
+    private void addTransactionCard(LedgerDatabase.Entry entry) {
+        LinearLayout card = addPanel();
+        LinearLayout row = horizontal();
+        TextView merchant = text(entry.merchant, 17);
+        merchant.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        row.addView(merchant, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView amount = text(currencySymbol(entry.currency) + money(entry.amountMinor), 17);
+        amount.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        amount.setTextColor(color(R.color.ledger_green_dark));
+        row.addView(amount);
+        card.addView(row);
+
+        LinearLayout metadata = horizontal();
+        TextView tag = chip(typeName(entry.type) + " · " + entry.category);
+        metadata.addView(tag, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView date = text(formatDateTime(entry.transactionAt), 13);
+        date.setTextColor(color(R.color.ledger_muted));
+        metadata.addView(date);
+        LinearLayout.LayoutParams metaParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        metaParams.topMargin = dp(8);
+        card.addView(metadata, metaParams);
+        TextView source = text(entry.bank, 12);
+        source.setTextColor(color(R.color.ledger_muted));
+        card.addView(source);
+        card.setOnClickListener(v -> editEntry(entry, -1));
+    }
+
+    private void showSearch(String initialQuery) {
+        beginPage("搜尋消費", true);
+        addBody("搜尋已保存的商戶／對象、類別與交易來源；只列出消費，金額按幣種分開。");
+        EditText searchField = field("輸入商戶或商品關鍵字", InputType.TYPE_CLASS_TEXT);
+        searchField.setText(initialQuery);
+        addField(root, "關鍵字", searchField);
+        addPrimaryAction("搜尋", () -> {
+            String query = searchField.getText().toString().trim();
+            if (query.isEmpty()) {
+                searchField.setError("請輸入商戶或商品關鍵字");
+                return;
+            }
+            showSearch(query);
+        });
+
+        if (initialQuery.isEmpty()) {
+            LinearLayout hint = addPanel();
+            addEmptyState(hint, "搜尋商戶或商品", "例如輸入商戶名稱、類別或銀行名稱。");
+            return;
+        }
+
+        List<LedgerDatabase.Entry> matches = database.searchExpenses(initialQuery);
+        addSectionTitle("「" + initialQuery + "」的消費");
+        if (matches.isEmpty()) {
+            LinearLayout empty = addPanel();
+            addEmptyState(empty, "沒有符合的消費記錄", "可試試較短的商戶或商品關鍵字。");
+            return;
+        }
+        long hkd = 0;
+        long cny = 0;
+        for (LedgerDatabase.Entry entry : matches) {
+            if ("HKD".equals(entry.currency)) hkd += entry.amountMinor;
+            else if ("CNY".equals(entry.currency)) cny += entry.amountMinor;
+        }
+        LinearLayout totals = addPanel();
+        addKeyValueRow(totals, "港幣消費總額", "HK$ " + money(hkd), true);
+        addKeyValueRow(totals, "人民幣消費總額", "¥ " + money(cny), true);
+        addKeyValueRow(totals, "消費筆數", String.valueOf(matches.size()) + " 筆", false);
+        addSectionTitle("消費明細");
+        for (LedgerDatabase.Entry entry : matches) addTransactionCard(entry);
+    }
+
+    private void showSummaryChooser() {
+        beginPage("消費總結", true);
+        addBody("選擇日期、週或月份查看支出摘要；港幣與人民幣分開統計，不作匯率換算。");
+        addActionGrid(
+                new String[]{"本日消費總結", "本週消費總結", "本月消費總結"},
+                new Runnable[]{
+                        () -> showSummary(SummaryPeriod.dayContaining(LocalDate.now())),
+                        () -> showSummary(SummaryPeriod.weekContaining(LocalDate.now())),
+                        () -> showSummary(SummaryPeriod.monthContaining(LocalDate.now()))
+                });
+    }
+
+    private void showSummary(SummaryPeriod period) {
+        beginPage(period.displayTitle(), true);
+        LinearLayout periodPanel = addPanel();
+        LinearLayout navigation = horizontal();
+        Button previous = iconButton("‹");
+        previous.setContentDescription("上一個期間");
+        previous.setOnClickListener(v -> showSummary(period.previous()));
+        navigation.addView(previous, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView range = text(period.rangeLabel(), 16);
+        range.setGravity(Gravity.CENTER);
+        range.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        navigation.addView(range, new LinearLayout.LayoutParams(0, dp(48), 1));
+        Button next = iconButton("›");
+        next.setContentDescription("下一個期間");
+        next.setOnClickListener(v -> showSummary(period.next()));
+        navigation.addView(next, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        periodPanel.addView(navigation);
+
+        ZoneId zone = ZoneId.systemDefault();
+        long start = period.startMillis(zone);
+        long end = period.endMillis(zone);
+        SummaryPeriod previousPeriod = period.previous();
+        long previousStart = previousPeriod.startMillis(zone);
+        long previousEnd = previousPeriod.endMillis(zone);
+        List<LedgerDatabase.Entry> expenses = database.expenses(start, end);
+        List<LedgerDatabase.Entry> previousExpenses = database.expenses(previousStart, previousEnd);
+        summaryPreviewBitmap = createSummaryBitmap(period, expenses, previousExpenses);
+        ImageView preview = new ImageView(this);
+        preview.setImageBitmap(summaryPreviewBitmap);
+        preview.setAdjustViewBounds(true);
+        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        preview.setContentDescription(period.displayTitle() + "圖片預覽");
+        LinearLayout.LayoutParams previewParams = wrapMatch();
+        previewParams.bottomMargin = dp(12);
+        root.addView(preview, previewParams);
+        addPrimaryAction("分享總結圖片",
+                () -> shareSummaryImage(period, expenses, previousExpenses));
+        addAction("下載總結圖片",
+                () -> chooseSummaryImageLocation(period, expenses, previousExpenses));
+    }
+
+    private Bitmap createSummaryBitmap(SummaryPeriod period, List<LedgerDatabase.Entry> expenses,
+                                       List<LedgerDatabase.Entry> previousExpenses) {
+        return SummaryImageRenderer.render(period.imageTitle(), period.comparisonLabel(),
+                expenses, previousExpenses, period.days());
+    }
+
+    private void shareSummaryImage(SummaryPeriod period, List<LedgerDatabase.Entry> expenses,
+                                   List<LedgerDatabase.Entry> previousExpenses) {
+        File directory = new File(getCacheDir(), "summary-shares");
+        if (!directory.exists() && !directory.mkdirs()) {
+            Toast.makeText(this, "無法建立分享圖片", Toast.LENGTH_LONG).show();
+            return;
+        }
+        File image = new File(directory, UUID.randomUUID().toString() + ".png");
+        Bitmap bitmap = createSummaryBitmap(period, expenses, previousExpenses);
+        try (FileOutputStream output = new FileOutputStream(image)) {
+            if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                throw new IOException("無法編碼圖片");
+            }
+        } catch (IOException exception) {
+            image.delete();
+            Toast.makeText(this, "建立分享圖片失敗：" + exception.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        } finally {
+            bitmap.recycle();
+        }
+
+        Uri imageUri = SummaryImageProvider.uriFor(this, image);
+        Intent send = new Intent(Intent.ACTION_SEND)
+                .setType("image/png")
+                .putExtra(Intent.EXTRA_STREAM, imageUri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        send.setClipData(ClipData.newUri(getContentResolver(), "消費總結", imageUri));
+        startActivity(Intent.createChooser(send, "分享消費總結"));
+    }
+
+    private void chooseSummaryImageLocation(SummaryPeriod period, List<LedgerDatabase.Entry> expenses,
+                                            List<LedgerDatabase.Entry> previousExpenses) {
+        pendingSummaryBitmap = createSummaryBitmap(period, expenses, previousExpenses);
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/png");
+        intent.putExtra(Intent.EXTRA_TITLE, "消費總結_" + period.startDate + ".png");
+        startActivityForResult(intent, SUMMARY_IMAGE_REQUEST);
+    }
+
+    private void saveSummaryImage(Uri uri) {
+        try (OutputStream output = getContentResolver().openOutputStream(uri)) {
+            if (output == null) throw new IOException("無法建立圖片檔案");
+            if (!pendingSummaryBitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                throw new IOException("無法編碼圖片");
+            }
+            Toast.makeText(this, "總結圖片已下載", Toast.LENGTH_SHORT).show();
+        } catch (IOException exception) {
+            Toast.makeText(this, "下載圖片失敗：" + exception.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
@@ -520,6 +706,10 @@ public final class MainActivity extends Activity {
         scroll.setFillViewport(true);
         scroll.addView(root);
         setContentView(scroll);
+        if (summaryPreviewBitmap != null) {
+            if (!summaryPreviewBitmap.isRecycled()) summaryPreviewBitmap.recycle();
+            summaryPreviewBitmap = null;
+        }
         if (showBack) {
             Button back = secondaryButton("‹  返回");
             back.setOnClickListener(v -> showHome());

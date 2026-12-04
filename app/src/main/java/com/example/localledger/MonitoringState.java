@@ -22,12 +22,20 @@ final class MonitoringState {
         preferences(context).edit().putLong("sms_last_seen", receivedAt).apply();
     }
 
+    static void recordNotificationCallback(Context context, long receivedAt) {
+        preferences(context).edit().putLong("notification_callback_last_seen", receivedAt).apply();
+    }
+
     static void recordOctopus(Context context, long receivedAt) {
         preferences(context).edit().putLong("octopus_last_seen", receivedAt).apply();
     }
 
     static long lastSms(Context context) {
         return preferences(context).getLong("sms_last_seen", 0);
+    }
+
+    static long lastNotificationCallback(Context context) {
+        return preferences(context).getLong("notification_callback_last_seen", 0);
     }
 
     static long lastOctopus(Context context) {

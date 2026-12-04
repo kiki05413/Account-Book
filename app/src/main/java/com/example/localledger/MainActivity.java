@@ -458,14 +458,24 @@ public final class MainActivity extends Activity {
         addSectionTitle("通知診斷");
         LinearLayout diagnostics = addPanel();
         addKeyValueRow(diagnostics, "通知使用權", hasNotificationAccess() ? "已授權" : "未授權", true);
-        addKeyValueRow(diagnostics, "監聽服務", MonitoringState.isConnected(this)
-                ? "系統已連接" : "未連接／尚無記錄", true);
-        addKeyValueRow(diagnostics, "最近連接", formatLastSeen(MonitoringState.lastConnected(this)), true);
+        addKeyValueRow(diagnostics, "服務連線回報", MonitoringState.isConnected(this)
+                ? "最近回報已連線" : "未連線／尚無記錄", true);
+        addKeyValueRow(diagnostics, "最後連線時間", formatLastSeen(MonitoringState.lastConnected(this)), true);
+        addKeyValueRow(diagnostics, "最近收到任何通知", formatLastSeen(
+                MonitoringState.lastNotificationCallback(this)), true);
         addKeyValueRow(diagnostics, "預設短信 App", smsPackage == null ? "未設定" : smsPackage, true);
         addKeyValueRow(diagnostics, "最近短信通知", formatLastSeen(MonitoringState.lastSms(this)), true);
         addKeyValueRow(diagnostics, "最近八達通通知", formatLastSeen(MonitoringState.lastOctopus(this)), true);
         addKeyValueRow(diagnostics, "成功通知", notificationsEnabled() ? "已開啟" : "未開啟", false);
         addBody(diagnostics, "只檢查預設短信 App 的財務通知及八達通通知；其他 App 通知不保存。格式未知的內容會先遮蔽敏感資料，再放入待確認。");
+        addBody(diagnostics, "服務連線狀態是最後回報值；若時間較舊，請重新開啟通知使用權設定，或重新啟動手機。");
+        if (smsPackage == null) {
+            addBody(diagnostics, "銀行短信無法記錄：手機目前未設定預設短信 App。請選擇平常收短信的 App；本地記帳不需要、也不應設為預設短信 App。");
+            addAction(diagnostics, "設定預設短信 App", this::openDefaultSmsSettings);
+        } else {
+            addAction(diagnostics, "檢查短信 App 通知與正文設定",
+                    () -> openAppNotificationSettings(smsPackage));
+        }
         addAction(diagnostics, "開啟通知使用權設定", () -> {
             refreshSettingsOnResume = true;
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
@@ -489,6 +499,18 @@ public final class MainActivity extends Activity {
         addBody(data, "成功通知包含交易明細，鎖定畫面會隱藏內容。請在系統設定允許通知，並開啟短信正文預覽。");
         addAction(data, "管理消費類別", this::showCategories);
         addAction(data, "匯出全部記錄為 CSV", this::startCsvExport);
+    }
+
+    private void openDefaultSmsSettings() {
+        refreshSettingsOnResume = true;
+        startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+    }
+
+    private void openAppNotificationSettings(String packageName) {
+        refreshSettingsOnResume = true;
+        Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName);
+        startActivity(intent);
     }
 
     private void showCategories() {

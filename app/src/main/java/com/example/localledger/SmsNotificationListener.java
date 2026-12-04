@@ -38,13 +38,15 @@ public final class SmsNotificationListener extends NotificationListenerService {
 
     @Override
     public void onNotificationPosted(StatusBarNotification statusBarNotification) {
+        long receivedAt = statusBarNotification.getPostTime();
+        MonitoringState.recordNotificationCallback(this, receivedAt);
+
         String smsPackage = Telephony.Sms.getDefaultSmsPackage(this);
         String packageName = statusBarNotification.getPackageName();
         boolean smsNotification = smsPackage != null && smsPackage.equals(packageName);
         boolean octopusNotification = !smsNotification && isOctopusPackage(packageName);
         if (!smsNotification && !octopusNotification) return;
 
-        long receivedAt = statusBarNotification.getPostTime();
         if (smsNotification) MonitoringState.recordSms(this, receivedAt);
         else MonitoringState.recordOctopus(this, receivedAt);
 
